@@ -106,21 +106,114 @@ When several packs match, a hash match ranks first, then the fingerprint that co
 
 ## Parameters
 
-Each `[[param]]` is a table or a 16-bit word at an `address`.
+Each `[[param]]` is a table, a `curve`, a single value of 16 bits (`word`) or of one byte (`byte`), or a `switch`, at an `address`.
 
 | Key | Applies to | Default | Meaning |
 |---|---|---|---|
 | `category`, `name` | all | required | Where the parameter appears in the list |
 | `doc` | all | `""` | What the parameter is, in plain words for someone who has not met it: shown at the top of its page and when pointing at it. Every parameter of a shipped pack has one |
 | `address` | all | required | Address of the data: a number, or where the ROM keeps it (see below) |
-| `kind` | all | required | `table` or `word` |
+| `kind` | all | required | `table`, `curve`, `word`, `byte` or `switch` |
+| `loaded_at` | all | | Where the instructions of the ROM keep this parameter's address: see [Tying a parameter to the code](#tying-a-parameter-to-the-code) |
+| `count`, `x` | curve | required | How many points the curve has, and its breakpoints: see [Curves](#curves) |
 | `rows`, `cols` | table | required | At least 2 x 2; cells are stored row by row. Each is a number, or where the ROM keeps it |
-| `cell` | all | `u8` (table), `u16be` (word) | `u8`, `u16be` or `u16le`. A word is `u16be` or `u16le` |
-| `min`, `max` | word | `0`, `65535` | Allowed range; equal values make the word read-only |
-| `unit`, `scale`, `bias` | all | `""`, `1`, `0` | Displayed value = raw x scale + bias |
+| `cell` | table, curve, word | `u8` (table, curve), `u16be` (word) | `u8`, `u16be` or `u16le`. A word is `u16be` or `u16le`; the values of a curve are `u8` or `u16le`. A byte and a switch are always one byte |
+| `min`, `max` | word, byte | `0`, `65535` (word) or `255` (byte) | Allowed range of what is stored; equal values make the value read-only |
+| `unit`, `scale`, `bias` | table, curve, word, byte | `""`, `1`, `0` | Displayed value = raw x scale + bias |
+| `conversion` | table, curve, word, byte | `linear` | How `scale` and `bias` are used, where a value is not stored on a straight line: see below |
+| `decimals` | table, curve, word, byte | by the step | Decimals the values are written with, 0 to 6 |
+| `mask` | switch | `0xFF` | The bits of its byte the switch is made of |
 | `vtec` | table | | Which cam state the ECU reads this table in |
 | `row_axis`, `col_axis` | table | required | See below |
 | `multiplier` | table | | See below |
+
+### Conversions
+
+The factory firmware stores some things in a form that suits its arithmetic, and a straight line does not turn them into what a person reads. `conversion` names the form:
+
+| `conversion` | Displayed value | Used for |
+|---|---|---|
+| `linear` | stored x `scale` + `bias` | Most values |
+| `reciprocal` | `scale` / stored + `bias` | An engine speed kept as the time one turn of the crank takes: `scale = 1875000` gives rpm. Needs a `min` of 1 or more |
+| `log` | `scale` x 2^(stored div 64) x (1 + (stored mod 64) / 64) + `bias` | An engine speed on the scale of the low-cam axis, which doubles every 64 steps: `scale = 500` gives rpm |
+| `temperature` | the sensor curve in degrees Celsius, x `scale` + `bias` | The reading of the coolant or the intake-air sensor. A higher reading is a colder sensor |
+
+```toml
+[[param]]
+category = "Limits"
+name = "Rev Limit Cut (Low Cam)"
+address = 0x649B
+kind = "word"
+cell = "u16le"
+conversion = "reciprocal"
+scale = 1875000
+unit = "rpm"
+min = 150       # 12500 rpm
+max = 3750      # 500 rpm
+```
+
+What is typed is stored as the nearest value the ROM can hold, and the page says what that came to. The steps of such a value are not all the same size: a rev limit near 7400 rpm moves in steps of about 29 rpm, one near 3000 rpm in steps of about 5. The page gives the step around the value as it stands. Raising the value always raises what is shown, whichever way the stored number goes.
+
+### Switches
+
+A `switch` is on or off. It is on while any bit of `mask` is set in its byte; turning it on sets those bits and turning it off clears them, and the other bits of the byte are left as they are. Without a `mask` the whole byte is the switch: off is 0, on is anything else, written as `0xFF`.
+
+```toml
+[[param]]
+category = "Switches"
+name = "VTEC Enabled"
+doc = "Ticked: the engine computer uses VTEC."
+address = 0x60E6
+kind = "switch"
+```
+
+Name a switch for what on means, so that its tick reads as a sentence.
+
+### Curves
+
+Most of what the factory firmware holds besides its maps is curves: a value for each of a few steps of one thing, such as the idle speed at seven coolant temperatures. The ROM keeps a curve as a list of records, each a breakpoint followed by its value, with the stored breakpoint falling from the first record to the last.
+
+```toml
+[[param]]
+category = "Idle"
+name = "Idle Speed by Coolant Temperature"
+address = 0x68CB                  # the first record
+loaded_at = [0x2FD5, 0x3077]
+kind = "curve"
+count = 7                         # records
+x = { label = "Coolant °C", conversion = "temperature" }
+cell = "u16le"                    # the value of each record
+conversion = "reciprocal"
+scale = 1875000
+unit = "rpm"
+```
+
+`x` describes the breakpoints:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `label` | required | What the breakpoints are, with the unit |
+| `cell` | `u8` | `u8`, or `u16le` for a breakpoint of two bytes |
+| `conversion`, `scale`, `bias` | `linear`, `1`, `0` | What a stored breakpoint stands for, as for a value |
+
+The value keys of the parameter (`cell`, `conversion`, `scale`, `bias`, `unit`, `decimals`) describe the value of each record.
+
+A curve is shown as a table of one row, its points in the order in which what the breakpoints show rises: the idle speed above starts at the coldest temperature. Where a larger stored breakpoint shows as a larger value (an engine speed, a pressure, a voltage), that is the last record first; where it shows as a smaller one (a temperature, which is a sensor reading that falls as the sensor warms), the records are shown as they are stored. The cells are changed like those of any table, and the graph shows the curve as its one line.
+
+Two neighbouring breakpoints may be the same: the firmware uses that to make a step. A breakpoint that is changed stays between its neighbours.
+
+### Tying a parameter to the code
+
+An address found on one ROM is right on another only if that ROM's instructions read the same place. `loaded_at` names where the instruction that loads the parameter keeps its address, low byte first: one address, or a list when several instructions load it.
+
+```toml
+address = 0x61D6
+loaded_at = 0x414F      # the two bytes there are D6 61
+```
+
+For an image whose bytes at `loaded_at` are not the parameter's address, the parameter is left out, and the Overview says so under **Not shown**. A tuning program that moves a table, or replaces the code that reads it, changes exactly those bytes; without the check the editor would show, and change, bytes the engine no longer reads.
+
+Among the images this is checked on, one tune of a Type R ROM has the instruction for the injector dead time replaced by another: it is shown every other curve, and not that one.
 
 ### Values the ROM keeps
 
